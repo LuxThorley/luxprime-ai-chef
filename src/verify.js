@@ -27,8 +27,9 @@ async function consume(q, raw, now = Date.now()) {
 async function sendVerification(q, env, user, base, fetchImpl) {
   if (!mailer.ready(env)) return { sent: false, reason: 'email-not-configured' };
   const raw = await issue(q, user.id); const link = `${base}/account.html?verify=${raw}`; const name = user.name || 'there';
-  return mailer.send(env, { to: user.email, subject: 'Confirm your email for AIchef.food',
-    text: `Hello ${name},\n\nPlease confirm your email address for AIchef.food so your ratings count and you can receive the magazine and household invites:\n${link}\n\nThis link expires in 24 hours. If you didn't create an account, just ignore this email.\n\nMalcolm · AIchef.food`,
+  // VERIFY_FROM (optional var, e.g. verify@aichef.food) overrides the site sender for this email only; same Resend domain.
+  return mailer.send(env.VERIFY_FROM ? { ...env, MAIL_FROM: env.VERIFY_FROM } : env, { to: user.email, subject: 'Confirm your email for AIchef.food',
+    text: `Hello ${name},\n\nPlease confirm your email address for AIchef.food so your ratings count and you can join a household and receive the magazine:\n${link}\n\nThis link expires in 24 hours. If you didn't create an account, just ignore this email.\n\nMalcolm · AIchef.food`,
     html: `<div style="font-family:Georgia,serif;max-width:520px;margin:0 auto;padding:28px;color:#25211c;background:#fbf8f2"><h1 style="font-weight:normal;font-style:italic">Confirm your email</h1><p>Hello ${String(name).replace(/[&<>"]/g, '')}, please confirm your address so your ratings count and you can receive the magazine and household invites.</p><p><a href="${link}" style="background:#f29a1f;color:#2a1104;text-decoration:none;padding:12px 20px;border-radius:999px;font:600 14px Arial,sans-serif">CONFIRM MY EMAIL</a></p><p style="font:12px Arial,sans-serif;color:#7a7065">This link expires in 24 hours. If you didn't create an account, ignore this email.<br>Malcolm · AIchef.food</p></div>` }, fetchImpl);
 }
 module.exports = { SCHEMA_SQL, TTL_MS, sha256, isVerified, issue, consume, sendVerification };

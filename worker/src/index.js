@@ -50,7 +50,7 @@ const SearchSchema = z.object({
   cuisine: z.string().trim().max(40).default('any'), cuisines: z.array(z.string().trim().min(1).max(40).regex(/^[\p{L} '\-&()]+$/u)).max(8).default([]), kidsMode: z.boolean().default(false), useRestaurant: z.boolean().optional(),
   escoffier: z.string().regex(/^\d{1,4}[a-z]?$/).optional()
 }).refine(q => q.include.length || q.dish, { message: 'Add at least one ingredient or describe a dish' });
-const AuthSchema = z.object({ email: z.string().trim().toLowerCase().email().max(200), password: z.string().min(8).max(200), name: z.string().trim().max(80).optional() });
+const AuthSchema = z.object({ email: z.string().trim().toLowerCase().email().max(200), password: z.string().min(8).max(200), name: z.string().trim().max(80).optional(), invite: z.string().regex(/^[0-9a-f]{48}$/).optional().catch(undefined) });
 const RegisterSchema = AuthSchema.extend({ confirmPassword: z.string().max(200).optional() }).refine(d => d.confirmPassword === undefined || d.confirmPassword === d.password, { message: 'Passwords don’t match', path: ['confirmPassword'] });
 const RecipeBlob = z.object({ id: z.string().max(120), title: z.string().max(140) }).passthrough();
 const SESSION_DAYS = 30;
@@ -174,12 +174,16 @@ app.post('/api/auth/register', rl('auth', 20, 900), async c => {
   const hash = await hashPassword(p.data.password);
   const u = await db(c).prepare('INSERT INTO users(email,password_hash,name,trial_ends_at) VALUES(?,?,?,?) RETURNING *').bind(p.data.email, hash, p.data.name || null, Date.now() + plansMod.TRIAL_DAYS * 864e5).first();
   await startSession(c, u); let verification = 'pending';
-  try { const r = await verifyMod.sendVerification(cq(c), c.env, u, appUrl(c)); if (r.sent) verification = 'sent'; } catch (e) { console.error('verify email', e && e.message); }
-  return c.json({ user: publicUser(await members.effectiveUser(db(c), u, c.env.IMAGES)), verification }, 201);
+  const hh = await joinFromAuth(c, u, p.data.invite); const fresh = hh.user;
+  if (verifyMod.isVerified(fresh)) verification = 'verified'; // the emailed household invite already proved the address
+  else try { const r = await verifyMod.sendVerification(cq(c), c.env, fresh, appUrl(c)); if (r.sent) verification = 'sent'; } catch (e) { console.error('verify email', e && e.message); }
+  return c.json({ user: publicUser(await members.effectiveUser(db(c), fresh, c.env.IMAGES)), verification, household: hh.household, inviteError: hh.inviteError }, 201);
 });
 app.post('/api/auth/verify', rl('verify', 30, 3600), async c => {
   const r = await verifyMod.consume(cq(c), String((await body(c)).token || '')); if (!r.ok) return c.json({ error: r.error, expired: !!r.expired }, 400);
-  const u = await db(c).prepare('SELECT * FROM users WHERE id=?').bind(r.userId).first(); return c.json({ ok: true, user: publicUser(u) });
+  let u = await db(c).prepare('SELECT * FROM users WHERE id=?').bind(r.userId).first(); let household = null;
+  try { const j = await members.acceptPending(db(c), u, c.env.IMAGES); if (j && j.ok && !j.already) household = 'joined'; } catch (e) { console.error('verify join', e && e.message); }
+  return c.json({ ok: true, household, user: publicUser(await members.effectiveUser(db(c), u, c.env.IMAGES)) });
 });
 app.post('/api/auth/verify/resend', rl('verify-resend', 5, 3600), needAuth, async c => {
   const u = c.get('user'); if (verifyMod.isVerified(u)) return c.json({ ok: true, verified: true });
@@ -194,10 +198,22 @@ app.post('/api/auth/login', rl('auth', 20, 900), async c => {
   const ok = await verifyPassword(p.data.password, u ? u.password_hash : null);
   if (!u || !ok) { await loginGuard.fail(db(c), p.data.email); return c.json({ error: 'Incorrect email or password' }, 401); }
   await loginGuard.clear(db(c), p.data.email);
-  await startSession(c, u); return c.json({ user: publicUser(u) });
+  await startSession(c, u); const hh = await joinFromAuth(c, u, p.data.invite);
+  return c.json({ user: publicUser(await members.effectiveUser(db(c), hh.user, c.env.IMAGES)), household: hh.household, inviteError: hh.inviteError });
 });
 app.post('/api/auth/logout', async c => { const sid = getCookie(c, 'lp_session'); if (sid) await db(c).prepare('DELETE FROM sessions WHERE id=?').bind(await sidHash(sid)).run(); deleteCookie(c, 'lp_session', { path: '/' }); return c.json({ ok: true }); });
-app.get('/api/me', c => c.json({ user: publicUser(c.get('user')) || null }));
+// Household invites: accept from the invite link at sign-up / sign-in, else any pending invite for a verified email. Never blocks auth.
+async function joinFromAuth(c, u, invite) {
+  let household = null, inviteError;
+  try { const j = invite ? await members.accept(db(c), u, invite, c.env.IMAGES) : await members.acceptPending(db(c), u, c.env.IMAGES);
+    if (j && j.ok) household = j.already ? 'member' : 'joined'; else if (j && invite) inviteError = j.error;
+  } catch (e) { console.error('household join', e && e.message); if (invite) inviteError = 'Couldn’t join the household just now — open the invite link again'; }
+  const user = household ? await db(c).prepare('SELECT * FROM users WHERE id=?').bind(u.id).first() : u;
+  return { user, household, inviteError };
+}
+app.get('/api/me', async c => { let u = c.get('user');
+  if (u && !u._associateOf && verifyMod.isVerified(u)) { try { const j = await members.acceptPending(db(c), u, c.env.IMAGES); if (j && j.ok) u = await members.effectiveUser(db(c), await db(c).prepare('SELECT * FROM users WHERE id=?').bind(u.id).first(), c.env.IMAGES); } catch (e) { console.error('me join', e && e.message); } }
+  return c.json({ user: publicUser(u) || null }); });
 const PwSchema = z.object({ currentPassword: z.string().min(1).max(200), newPassword: z.string().min(8, 'New password must be at least 8 characters').max(200), confirmPassword: z.string().max(200).optional() }).refine(d => d.confirmPassword === undefined || d.confirmPassword === d.newPassword, { message: 'New passwords don’t match', path: ['confirmPassword'] });
 app.post('/api/auth/password', rl('auth', 20, 900), needAuth, async c => {
   const p = PwSchema.safeParse(await body(c)); if (!p.success) return bad(c, p.error);
@@ -530,19 +546,21 @@ app.post('/api/members/invite', rl('invite', 20, 3600), needAuth, async c => {
   if (!verifyMod.isVerified(u)) return c.json({ error: 'Please confirm your email address before inviting household members', verify: true }, 403);
   const r = await members.invite(db(c), u, p.data.email); if (r.error) return c.json({ error: r.error }, r.status);
   const link = `${appUrl(c)}/account.html?invite=${r.token}`; let emailed = false;
+  const tier = plansMod.associatePlan(u) === 'restaurant' ? 'Restauranteur' : 'Gastronomique · Lux Prime';
   if (magW.emailReady(c.env)) { try {
-    const who = u.name || u.email; const res = await mailer.send(c.env, { to: p.data.email, subject: `${who} invited you to their AIchef.food Gastronomique plan`,
-      text: `${who} has invited you to join their AIchef.food Gastronomique · Lux Prime household: unlimited AI chef recipes and your own personalised monthly magazine.\n\nAccept (sign in or create a free account with this email address): ${link}\n\nIf you weren't expecting this, just ignore this email.` }); emailed = !!res.sent; } catch (e) { console.error('invite email', e && e.message); } }
+    const who = u.name || u.email; const res = await mailer.send(c.env, { to: p.data.email, subject: `${who} invited you to their AIchef.food ${tier} household`,
+      text: `${who} has invited you to join their AIchef.food ${tier} household: unlimited AI chef recipes and your own personalised monthly magazine.\n\nAccept (create a free account or sign in with this email address — this link also confirms your email): ${link}\n\nIf you weren't expecting this, just ignore this email.` }); emailed = !!res.sent; } catch (e) { console.error('invite email', e && e.message); } }
+  if (emailed) await members.markMailed(c.env.IMAGES, r.id);
   return c.json({ ok: true, emailed, link });
 });
 app.delete('/api/members/me', needAuth, async c => { await members.leave(db(c), c.get('user')); return c.json({ ok: true }); });
 app.delete('/api/members/:id', needAuth, async c => { const r = await members.remove(db(c), c.get('user'), +c.req.param('id') || 0); return c.json({ ok: !!r.meta.changes }); });
 app.post('/api/members/accept', rl('accept', 20, 3600), needAuth, async c => {
   const t = String((await body(c)).token || ''); if (!/^[0-9a-f]{48}$/.test(t)) return c.json({ error: 'Invalid invite link' }, 400);
-  if (!verifyMod.isVerified(c.get('user'))) return c.json({ error: 'Please confirm your email address first, then accept the invite', verify: true }, 403);
-  const raw = await db(c).prepare('SELECT * FROM users WHERE id=?').bind(c.get('user').id).first();
-  const r = await members.accept(db(c), raw, t); if (r.error) return c.json({ error: r.error }, r.status);
-  return c.json({ ok: true, user: publicUser(await members.effectiveUser(db(c), raw, c.env.IMAGES)) });
+  let raw = await db(c).prepare('SELECT * FROM users WHERE id=?').bind(c.get('user').id).first();
+  const r = await members.accept(db(c), raw, t, c.env.IMAGES); if (r.error) return c.json({ error: r.error }, r.status);
+  raw = await db(c).prepare('SELECT * FROM users WHERE id=?').bind(raw.id).first();
+  return c.json({ ok: true, already: !!r.already, verified: verifyMod.isVerified(raw), user: publicUser(await members.effectiveUser(db(c), raw, c.env.IMAGES)) });
 });
 
 // ---- AIchef.food Magazine ----
