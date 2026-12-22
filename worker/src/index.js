@@ -16,6 +16,7 @@ import { securityTxt } from './securitytxt.js';
 installLogRedaction();
 const sidHash = sid => sha256Hex('sid:' + sid); // D1 stores only this hash of the session cookie
 import { stripeApi , stripeGet } from './stripe.js';
+import { checkAccountPin, webhookAccountOk } from './stripe-pin.js';
 import stripeCust from '../../src/stripecust.js';
 import * as magW from './magazine.js';
 import * as members from './members.js';
@@ -91,6 +92,9 @@ app.post('/api/billing/webhook', async c => {
   const raw = await c.req.text();
   if (!(await verifyStripeSignature(raw, c.req.header('stripe-signature'), c.env.STRIPE_WEBHOOK_SECRET))) return c.text('Webhook signature error', 400);
   const event = JSON.parse(raw);
+  // Account pin: only events from the Lux Sanctum account are processed (signature already proves the Lux Sanctum endpoint secret).
+  if (!webhookAccountOk(c.env, event)) return c.json({ error: 'Account mismatch — event rejected' }, 400);
+  { const pin = await checkAccountPin(c.env); if (!pin.pinned) { console.error('stripe account pin failed', pin.reason); return c.json({ error: 'Payments paused', code: 'PAYMENTS_PAUSED' }, 503); } }
   if (await db(c).prepare('SELECT 1 FROM stripe_events WHERE id=?').bind(event.id).first()) return c.json({ received: true, duplicate: true });
   await db(c).prepare('INSERT INTO stripe_events(id) VALUES(?)').bind(event.id).run();
   const o = event.data.object; const E = c.env;
@@ -227,6 +231,8 @@ app.post('/api/auth/password', rl('auth', 20, 900), needAuth, async c => {
 app.delete('/api/me', needAuth, async c => { if (isTester(c.get('user'))) return c.json({ error: 'The shared test account can’t be deleted from the site' }, 403); await db(c).prepare('DELETE FROM users WHERE id=?').bind(c.get('user').id).run(); deleteCookie(c, 'lp_session', { path: '/' }); return c.json({ ok: true }); });
 app.get('/.well-known/security.txt', c => new Response(securityTxt(), { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=86400' } }));
 app.get('/security.txt', c => c.redirect('/.well-known/security.txt', 301));
+// Read-only account-pin status for Sentinel (no secrets; account ids are not sensitive). Forces a fresh Stripe check.
+app.get('/api/billing/account-pin', async c => { const pin = await checkAccountPin(c.env, { force: true }); return c.json({ pinned: pin.pinned, expected: pin.expected, resolved: pin.resolved, reason: pin.reason, checkedAt: new Date().toISOString() }, pin.pinned ? 200 : 503, { 'Cache-Control': 'no-store' }); });
 app.get('/api/health', c => c.json({ ok: true, runtime: 'cloudflare-workers', ai: ai.config().provider, aiEnabled: ai.aiEnabled(), stripe: !!c.env.STRIPE_SECRET_KEY }));
 app.get('/api/plans', c => { const s = !!c.env.STRIPE_SECRET_KEY; const m = plansMod.magazine(); return c.json({ plans: Object.values(plans()).map(({ priceId, annualPriceId, ...p }) => ({ ...p, searches: p.searches === Infinity ? 'unlimited' : p.searches, available: p.id === 'free' || !!(s && priceId), availableAnnual: p.id === 'free' || !!(s && annualPriceId) })), magazine: { price: m.price, annualPrice: m.annualPrice, savePct: m.savePct } }); });
 app.get('/api/options', c => c.json({ diets: DIETS, allergens: UK14, cuisines: ['any', ...[...new Set([...RECIPES.map(r => r.cuisine), ...community.FUSION_CUISINES, 'Medicinal', ...Object.keys(kwMod.STYLE_CUISINES)])].sort()] }));
@@ -809,8 +815,11 @@ app.get('/m/menu/:tok', async c => {
 <p class="actions" style="justify-content:center;margin-top:28px"><a class="btn" href="/m/menu/${escH(c.req.param('tok'))}/pdf">Download PDF</a></p><p class="mfoot">Please tell your server about any allergies · Menu composed with Malcolm on <a href="/restauranteur.html">AIchef.food</a></p></main></body></html>`);
 });
 
+const paymentsPaused = c => c.json({ error: 'Payments are paused — please try again later', code: 'PAYMENTS_PAUSED' }, 503);
+async function pinOk(E) { const pin = await checkAccountPin(E); if (!pin.pinned) console.error('stripe account pin failed', pin.reason); return pin.pinned; }
 app.post('/api/billing/checkout', needAuth, async c => {
   const E = c.env; if (!E.STRIPE_SECRET_KEY) return c.json({ error: 'Payments are not configured yet' }, 503);
+  if (!(await pinOk(E))) return paymentsPaused(c);
   const b = await body(c); const u = c.get('user'); const base = appUrl(c); const annual = b && b.interval === 'year';
   if (b && b.plan === 'magazine') {
     const magPrice = annual ? E.STRIPE_PRICE_MAGAZINE_ANNUAL : E.STRIPE_PRICE_MAGAZINE;
@@ -903,6 +912,7 @@ const giftOpts = () => ({ plans: Object.entries(giftMod.GIFT_PLANS).map(([id, p]
 app.get('/api/gift/options', c => c.json({ ...giftOpts(), onSale: !!c.env.STRIPE_SECRET_KEY }));
 app.post('/api/gift/checkout', needAuth, rl('giftco', 10, 600), async c => {
   const E = c.env; if (!E.STRIPE_SECRET_KEY) return c.json({ error: 'Payments are not configured yet' }, 503);
+  if (!(await pinOk(E))) return paymentsPaused(c);
   const u = c.get('user'); const p = giftMod.OrderSchema.safeParse((await body(c)) || {});
   if (!p.success) return c.json({ error: p.error.issues[0].message, field: p.error.issues[0].path[0] }, 400);
   const order = await giftMod.createOrder(E.IMAGES, p.data, u); const base = appUrl(c); const gp = giftMod.GIFT_PLANS[order.plan];
@@ -939,6 +949,7 @@ app.post('/api/gift/redeem', needAuth, rl('giftred', 10, 600), async c => {
 });
 app.post('/api/billing/portal', needAuth, async c => {
   if (!c.env.STRIPE_SECRET_KEY) return c.json({ error: 'Payments are not configured yet' }, 503);
+  if (!(await pinOk(c.env))) return paymentsPaused(c);
   const u = c.get('user'); if (!u.stripe_customer_id) return c.json({ error: 'No subscription yet' }, 400);
   const s = await stripeApi(c.env.STRIPE_SECRET_KEY, 'billing_portal/sessions', { customer: await liveCustomer(c, u), return_url: `${appUrl(c)}/account.html` });
   return c.json({ url: s.url });
